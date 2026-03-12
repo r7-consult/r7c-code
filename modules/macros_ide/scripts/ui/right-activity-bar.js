@@ -34,7 +34,7 @@ try {
   const PANE_AI_JOBS = 'ai-job-monitor';
   const AI_FREE_PROVIDER_ID = 'openai';
   const AI_FREE_LOCKED_MODEL_ID = 'gpt-4o-mini';
-  const AI_FREE_RESTRICTIONS_ENABLED = true;
+  const AI_FREE_RESTRICTIONS_ENABLED = false;
   const TestId = typeof window !== 'undefined' ? window.TestId : null;
   let currentPane = null; // e.g., 'ai-connection'
   let currentAgentsTab = 'connection';
@@ -1029,6 +1029,16 @@ try {
       return connection;
     }
 
+    function getDefaultConnectionModel() {
+      try {
+        const fromConfig = window.AIConfiguration?.getDefaultModel?.(AI_FREE_PROVIDER_ID);
+        if (typeof fromConfig === 'string' && fromConfig.trim()) {
+          return fromConfig.trim();
+        }
+      } catch (_) {}
+      return AI_FREE_LOCKED_MODEL_ID;
+    }
+
     const state = {
       connections: [],
       filter: 'all',
@@ -1180,8 +1190,11 @@ try {
       picker.style.left = `${Math.max(0, rect.left - hostRect.left)}px`
       picker.style.top = `${Math.max(0, rect.bottom - hostRect.top + 4)}px`
       picker.style.minWidth = `${Math.max(rect.width, 200)}px`
+      picker.style.width = `${Math.max(rect.width, 200)}px`
+      picker.style.maxWidth = `${Math.max(rect.width, 200)}px`
       picker.style.maxHeight = '240px'
       picker.style.overflowY = 'auto'
+      picker.style.overflowX = 'hidden'
       picker.style.background = 'var(--color-bg-primary, #1f1f1f)'
       picker.style.color = 'var(--color-text-primary, #d4d4d4)'
       picker.style.border = '1px solid var(--color-border-default, #3c3c3c)'
@@ -1215,6 +1228,14 @@ try {
         item.style.borderRadius = '4px'
         item.style.cursor = 'pointer'
         item.style.outline = 'none'
+        item.style.display = 'block'
+        item.style.width = '100%'
+        item.style.minWidth = '0'
+        item.style.boxSizing = 'border-box'
+        item.style.whiteSpace = 'nowrap'
+        item.style.overflow = 'hidden'
+        item.style.textOverflow = 'ellipsis'
+        item.title = opt.textContent || opt.value || ''
         const isActive = selectEl.value === opt.value
         item.style.background = isActive ? 'var(--vscode-list-focusBackground,#094771)' : 'transparent'
         item.style.color = isActive ? 'var(--vscode-list-focusForeground,#ffffff)' : 'var(--vscode-foreground,#d4d4d4)'
@@ -2190,15 +2211,16 @@ try {
     }
 
     function renderModelRows(connection) {
+      const fallbackModel = getDefaultConnectionModel();
       const currentModel = typeof connection.primaryModelId === 'string' && connection.primaryModelId.trim().length
         ? connection.primaryModelId.trim()
-        : AI_FREE_LOCKED_MODEL_ID;
+        : fallbackModel;
       connection.primaryModelId = currentModel;
       connection.models = [{ id: currentModel }];
       return `
         <label class="ai-connection-model-label" for="ai-connection-model-input">Model ID</label>
         <div class="ai-connection-model-row ai-connection-model-row-input">
-          <input id="ai-connection-model-input" class="vscode-input" type="text" value="${escapeAttr(currentModel)}" placeholder="gpt-4o-mini" spellcheck="false" autocomplete="off" autocapitalize="off" />
+          <input id="ai-connection-model-input" class="vscode-input" type="text" value="${escapeAttr(currentModel)}" placeholder="${escapeAttr(fallbackModel)}" spellcheck="false" autocomplete="off" autocapitalize="off" />
           <button class="settings-btn settings-btn-secondary" id="ai-connection-model-reset" type="button" title="Reset to default model">Reset</button>
         </div>
       `;
@@ -2207,7 +2229,36 @@ try {
     function renderModelSuggestions(connection, catalog, isLoading = false, cacheEntry = null) {
       const suggestionsEl = inspectorEl.querySelector('#ai-connection-model-suggestions');
       if (!suggestionsEl) return;
-      suggestionsEl.innerHTML = '<div class="ai-connection-model-suggestions-empty">Type any supported OpenAI model id (e.g. gpt-4o-mini, gpt-4o, o4-mini) to override the default. Leave the field empty to revert to gpt-4o-mini.</div>';
+
+      const list = Array.isArray(catalog) ? catalog : [];
+      const loadingHtml = isLoading
+        ? '<div class="ai-connection-model-suggestions-empty">Loading models…</div>'
+        : '';
+      const errorHtml = cacheEntry && cacheEntry.lastFetchError
+        ? `<div class="ai-connection-model-suggestions-empty" style="color: var(--vscode-errorForeground,#f48771);">${escapeHtml(cacheEntry.lastFetchError)}</div>`
+        : '';
+
+      if (!list.length) {
+        const fallbackModel = getDefaultConnectionModel();
+        suggestionsEl.innerHTML = `${loadingHtml}${errorHtml}<div class="ai-connection-model-suggestions-empty">Type any supported OpenAI model id (e.g. gpt-4o, gpt-4.1, o4-mini). Leave the field empty to revert to ${escapeHtml(fallbackModel)}.</div>`;
+        return;
+      }
+
+      const rows = list
+        .slice(0, 30)
+        .map((model) => {
+          const id = typeof model?.id === 'string' ? model.id.trim() : '';
+          if (!id) return '';
+          return `<button type="button" class="settings-btn settings-btn-secondary ai-model-suggestion" data-model-id="${escapeAttr(id)}">${escapeHtml(id)}</button>`;
+        })
+        .filter(Boolean)
+        .join('');
+
+      const truncatedHint = list.length > 30
+        ? `<div class="ai-connection-model-suggestions-empty">Showing first 30 of ${list.length} models.</div>`
+        : '';
+
+      suggestionsEl.innerHTML = `${loadingHtml}${errorHtml}<div class="ai-connection-model-suggestions-list">${rows}</div>${truncatedHint}`;
     }
 
     function renderInspector() {
@@ -2308,7 +2359,32 @@ try {
         </section>
       `;
       setFeedback(state.feedbackMessage, state.feedbackTone);
-      renderModelSuggestions(connection, [], false, null);
+      let applyModelValue = null;
+      const bindModelSuggestionButtons = () => {
+        if (typeof applyModelValue !== 'function') return;
+        Array.from(inspectorEl.querySelectorAll('.ai-model-suggestion')).forEach((button) => {
+          addInspectorListener(button, 'click', (event) => {
+            event.preventDefault();
+            const nextModel = button.dataset.modelId || '';
+            if (!nextModel) return;
+            if (modelInput) {
+              modelInput.value = nextModel;
+            }
+            applyModelValue(nextModel);
+          });
+        });
+      };
+      const updateModelSuggestions = (isLoading = false) => {
+        const normalizedProviderId = normalizeProviderId(connection.providerId);
+        let cachedList = getCachedProviderModels(connection.providerId);
+        if (!Array.isArray(cachedList) || !cachedList.length) {
+          cachedList = loadProviderModels(connection.providerId);
+        }
+        const cacheEntry = providerModelsCache.get(normalizedProviderId) || null;
+        renderModelSuggestions(connection, cachedList, isLoading, cacheEntry);
+        bindModelSuggestionButtons();
+      };
+      updateModelSuggestions(false);
 
       const nameInput = inspectorEl.querySelector('#ai-connection-name-input');
       addInspectorListener(nameInput, 'input', () => {
@@ -2351,7 +2427,7 @@ try {
 
       const modelInput = inspectorEl.querySelector('#ai-connection-model-input');
       const resetModelBtn = inspectorEl.querySelector('#ai-connection-model-reset');
-      const applyModelValue = (rawValue) => {
+      applyModelValue = (rawValue) => {
         const trimmed = (rawValue || '').trim();
         const effective = trimmed || AI_FREE_LOCKED_MODEL_ID;
         connection.primaryModelId = effective;
@@ -2361,6 +2437,7 @@ try {
         }
         renderTree();
       };
+      bindModelSuggestionButtons();
       addInspectorListener(modelInput, 'input', () => {
         applyModelValue(modelInput.value);
       });
@@ -2370,9 +2447,9 @@ try {
       addInspectorListener(resetModelBtn, 'click', (event) => {
         event.preventDefault();
         if (modelInput) {
-          modelInput.value = AI_FREE_LOCKED_MODEL_ID;
+          modelInput.value = getDefaultConnectionModel();
         }
-        applyModelValue(AI_FREE_LOCKED_MODEL_ID);
+        applyModelValue(getDefaultConnectionModel());
       });
 
       const toggleSecretBtn = inspectorEl.querySelector('#ai-connection-toggle-secret');
@@ -2391,12 +2468,13 @@ try {
         if (ok) {
           setFeedback('Secret saved locally for this connection.', 'success');
           providerModelsCache.delete(normalizeProviderId(connection.providerId));
+          updateModelSuggestions(true);
           scheduleProviderModelFetch(connection.providerId, {
             apiKey: value,
             onComplete: () => {
               if (state.editing && state.editing.id === connection.id) {
                 renderTree();
-                renderInspector();
+                updateModelSuggestions(false);
               }
             }
           });
@@ -2404,6 +2482,24 @@ try {
           setFeedback('Failed to store secret.', 'error');
         }
       });
+
+      const currentSecret = typeof secret === 'string' ? secret.trim() : '';
+      if (currentSecret) {
+        const normalizedProviderId = normalizeProviderId(connection.providerId);
+        const cacheEntry = providerModelsCache.get(normalizedProviderId) || null;
+        const hasRemoteModels = cacheEntry?.source === 'remote' && Array.isArray(cacheEntry?.models) && cacheEntry.models.length > 0;
+        if (!hasRemoteModels) {
+          updateModelSuggestions(true);
+          scheduleProviderModelFetch(connection.providerId, {
+            apiKey: currentSecret,
+            onComplete: () => {
+              if (state.editing && state.editing.id === connection.id) {
+                updateModelSuggestions(false);
+              }
+            }
+          });
+        }
+      }
 
       const advancedLoggingEl = inspectorEl.querySelector('#ai-connection-advanced-logging');
       if (advancedLoggingEl) {
@@ -2588,8 +2684,12 @@ try {
       }
       draft.name = name;
       draft.providerId = AI_FREE_PROVIDER_ID;
-      draft.models = [{ id: AI_FREE_LOCKED_MODEL_ID }];
-      draft.primaryModelId = AI_FREE_LOCKED_MODEL_ID;
+      const fallbackModel = getDefaultConnectionModel();
+      const models = sanitiseModels(draft);
+      draft.models = models.length ? models : [{ id: (draft.primaryModelId || fallbackModel) }];
+      draft.primaryModelId = (typeof draft.primaryModelId === 'string' && draft.primaryModelId.trim())
+        ? draft.primaryModelId.trim()
+        : (draft.models[0]?.id || fallbackModel);
       draft.status = draft.status || 'unknown';
       draft.comment = draft.comment || '';
       draft.tags = Array.isArray(draft.tags)
@@ -2649,6 +2749,14 @@ try {
       populateFilterOptions();
       renderTree();
       renderInspector();
+      try {
+        document.dispatchEvent(new CustomEvent('aiConnections:updated', { detail: { connections: state.connections } }));
+      } catch (_) {}
+      try {
+        if (typeof refreshConnectionsFromSettings === 'function') {
+          refreshConnectionsFromSettings({ aiConnections: state.connections });
+        }
+      } catch (_) {}
     }
 
     function deleteCurrentConnection() {
@@ -2684,13 +2792,14 @@ try {
 
     function startCreateConnection(defaultProvider) {
       const providerId = AI_FREE_PROVIDER_ID;
+      const defaultModel = getDefaultConnectionModel();
       const now = Date.now();
       const draft = {
         id: `conn-${Math.random().toString(36).slice(2, 9)}${now.toString(36)}`,
         providerId,
         name: `New ${getProviderLabel(providerId)}`,
-        models: [{ id: AI_FREE_LOCKED_MODEL_ID }],
-        primaryModelId: AI_FREE_LOCKED_MODEL_ID,
+        models: [{ id: defaultModel }],
+        primaryModelId: defaultModel,
         comment: '',
         tags: [],
         status: 'unknown',
@@ -4321,35 +4430,263 @@ async function renderChat() {
     if (!container) return;
     disposeCodeGraph();
 
-    let agentStore = window.AIAgentStore || null;
-    const storeReady = window.AIAgentStoreReady;
-    if (!agentStore && storeReady && typeof storeReady.then === 'function') {
-      try {
-        await storeReady;
-        agentStore = window.AIAgentStore || null;
-      } catch (_) {}
+    const providerFactory = window.AIProviderFactory || null;
+    const CHAT_IDB_DB_NAME = 'r7c_ai_chat';
+    const CHAT_IDB_STORE_NAME = 'chat_state';
+    const CHAT_IDB_STATE_KEY = 'main';
+    const CHAT_IDB_VERSION = 1;
+
+    const isObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
+
+    function createEmptySelectionState() {
+      return {
+        connectionId: null,
+        sessionByConnection: {}
+      };
     }
 
-    const providerFactory = window.AIProviderFactory || null;
-    const conversationStore = window.__aiChatConversations || (window.__aiChatConversations = {});
+    function createSessionId() {
+      return `chat-${Math.random().toString(36).slice(2, 8)}${Date.now().toString(36)}`;
+    }
 
-    const activeSetId = agentStore?.getActiveSetId?.();
-    const allAgents = agentStore?.listAgents?.(activeSetId) || [];
-    const mainAgentId = allAgents[0]?.id || null;
-    const selectedPerSet = window.__aiChatSelectedAgents || (window.__aiChatSelectedAgents = {});
-    let selectedAgentId = selectedPerSet[activeSetId || 'main'] || (agentStore?.getSelectedAgent?.()?.agent?.id ?? mainAgentId);
-    let currentAgentSnapshot = selectedAgentId ? agentStore?.getSelectedAgent?.() : null;
+    function sanitizeMessages(messages) {
+      if (!Array.isArray(messages)) return [];
+      return messages.map((entry) => {
+        if (!isObject(entry)) return null;
+        const role = typeof entry.role === 'string' ? entry.role : 'assistant';
+        if (!['user', 'assistant', 'system'].includes(role)) return null;
+        const content = typeof entry.content === 'string' ? entry.content : String(entry.content || '');
+        return { role, content };
+      }).filter(Boolean);
+    }
+
+    function sanitizeConversationStore(raw) {
+      if (!isObject(raw)) return {};
+      const out = {};
+      Object.entries(raw).forEach(([key, bucket]) => {
+        if (!isObject(bucket)) return;
+        const sessions = Array.isArray(bucket.sessions) ? bucket.sessions : [];
+        const normalizedSessions = sessions.map((session) => {
+          if (!isObject(session)) return null;
+          const id = typeof session.id === 'string' && session.id.trim() ? session.id.trim() : createSessionId();
+          const title = typeof session.title === 'string' && session.title.trim() ? session.title : 'New chat';
+          const createdAt = Number.isFinite(session.createdAt) ? session.createdAt : Date.now();
+          const updatedAt = Number.isFinite(session.updatedAt) ? session.updatedAt : createdAt;
+          const messages = sanitizeMessages(session.messages);
+          return { id, title, createdAt, updatedAt, messages };
+        }).filter(Boolean);
+        out[String(key)] = { sessions: normalizedSessions };
+      });
+      return out;
+    }
+
+    function sanitizeSelectionState(raw) {
+      const safe = createEmptySelectionState();
+      if (!isObject(raw)) return safe;
+      if (typeof raw.connectionId === 'string' && raw.connectionId.trim()) {
+        safe.connectionId = raw.connectionId;
+      }
+      if (isObject(raw.sessionByConnection)) {
+        Object.entries(raw.sessionByConnection).forEach(([key, value]) => {
+          if (typeof value === 'string' && value.trim()) {
+            safe.sessionByConnection[String(key)] = value;
+          }
+        });
+      }
+      return safe;
+    }
+
+    function supportsIndexedDb() {
+      return typeof window !== 'undefined' && typeof window.indexedDB !== 'undefined';
+    }
+
+    function openChatDb() {
+      return new Promise((resolve, reject) => {
+        if (!supportsIndexedDb()) {
+          reject(new Error('IndexedDB is not supported'));
+          return;
+        }
+        let request;
+        try {
+          request = window.indexedDB.open(CHAT_IDB_DB_NAME, CHAT_IDB_VERSION);
+        } catch (error) {
+          reject(error);
+          return;
+        }
+        request.onerror = () => reject(request.error || new Error('Failed to open IndexedDB'));
+        request.onupgradeneeded = () => {
+          const db = request.result;
+          if (!db.objectStoreNames.contains(CHAT_IDB_STORE_NAME)) {
+            db.createObjectStore(CHAT_IDB_STORE_NAME);
+          }
+        };
+        request.onsuccess = () => resolve(request.result);
+      });
+    }
+
+    async function loadChatStateFromIndexedDb() {
+      if (!supportsIndexedDb()) return null;
+      let db = null;
+      try {
+        db = await openChatDb();
+        const payload = await new Promise((resolve, reject) => {
+          const tx = db.transaction(CHAT_IDB_STORE_NAME, 'readonly');
+          const store = tx.objectStore(CHAT_IDB_STORE_NAME);
+          const request = store.get(CHAT_IDB_STATE_KEY);
+          request.onerror = () => reject(request.error || new Error('Failed to load chat state'));
+          request.onsuccess = () => resolve(request.result || null);
+        });
+        if (!isObject(payload)) return null;
+        return {
+          conversationStore: sanitizeConversationStore(payload.conversationStore),
+          chatSelectionState: sanitizeSelectionState(payload.chatSelectionState)
+        };
+      } catch (_) {
+        return null;
+      } finally {
+        try { db?.close?.(); } catch (_) {}
+      }
+    }
+
+    async function persistChatStateToIndexedDb(conversationStoreRef, chatSelectionStateRef) {
+      if (!supportsIndexedDb()) return;
+      let db = null;
+      try {
+        db = await openChatDb();
+        const payload = {
+          version: CHAT_IDB_VERSION,
+          updatedAt: Date.now(),
+          conversationStore: sanitizeConversationStore(conversationStoreRef),
+          chatSelectionState: sanitizeSelectionState(chatSelectionStateRef)
+        };
+        await new Promise((resolve, reject) => {
+          const tx = db.transaction(CHAT_IDB_STORE_NAME, 'readwrite');
+          tx.oncomplete = () => resolve();
+          tx.onerror = () => reject(tx.error || new Error('Failed to persist chat state'));
+          tx.objectStore(CHAT_IDB_STORE_NAME).put(payload, CHAT_IDB_STATE_KEY);
+        });
+      } catch (_) {
+      } finally {
+        try { db?.close?.(); } catch (_) {}
+      }
+    }
+
+    const inMemoryConversationStore = sanitizeConversationStore(window.__aiChatConversationsByConnection || {});
+    const inMemorySelectionState = sanitizeSelectionState(window.__aiChatSelectionState || createEmptySelectionState());
+    const persistedChatState = await loadChatStateFromIndexedDb();
+
+    const hasPersistedData = !!(persistedChatState
+      && isObject(persistedChatState.conversationStore)
+      && Object.keys(persistedChatState.conversationStore).length);
+
+    const conversationStore = hasPersistedData
+      ? persistedChatState.conversationStore
+      : inMemoryConversationStore;
+    const chatSelectionState = hasPersistedData
+      ? persistedChatState.chatSelectionState
+      : inMemorySelectionState;
+
+    window.__aiChatConversationsByConnection = conversationStore;
+    window.__aiChatSelectionState = chatSelectionState;
+
+    let persistTimer = null;
+    const scheduleChatStatePersist = (delay = 180) => {
+      try {
+        if (persistTimer) clearTimeout(persistTimer);
+      } catch (_) {}
+      persistTimer = setTimeout(() => {
+        persistTimer = null;
+        persistChatStateToIndexedDb(conversationStore, chatSelectionState);
+      }, Math.max(0, delay));
+    };
+
+    function listConnections() {
+      try {
+        const ensured = window.SettingsStore?.ensureAiConnections?.();
+        if (Array.isArray(ensured)) return ensured;
+      } catch (_) {}
+      try {
+        const list = window.SettingsStore?.getAiConnections?.();
+        if (Array.isArray(list)) return list;
+      } catch (_) {}
+      return [];
+    }
+
+    function findConnectionById(connections, connectionId) {
+      if (!connectionId) return null;
+      return (connections || []).find((entry) => entry && entry.id === connectionId) || null;
+    }
+
+    let connectionCatalog = listConnections();
+    let selectedConnectionId = findConnectionById(connectionCatalog, chatSelectionState.connectionId)
+      ? chatSelectionState.connectionId
+      : (connectionCatalog[0]?.id || null);
+    chatSelectionState.connectionId = selectedConnectionId;
     let currentChatContext = null;
 
-    function ensureConversation(agentId) {
-      const key = agentId || '__global__';
+    function getConversationBucket(connectionId) {
+      const key = connectionId || '__no_connection__';
       if (!conversationStore[key]) {
-        conversationStore[key] = { messages: [] };
+        conversationStore[key] = {
+          sessions: []
+        };
       }
       return conversationStore[key];
     }
 
-    let chatState = ensureConversation(selectedAgentId);
+    function createSession(connectionId, title = 'New chat') {
+      const bucket = getConversationBucket(connectionId);
+      const id = createSessionId();
+      const now = Date.now();
+      const session = {
+        id,
+        title,
+        createdAt: now,
+        updatedAt: now,
+        messages: []
+      };
+      bucket.sessions.unshift(session);
+      scheduleChatStatePersist();
+      return session;
+    }
+
+    function ensureConversation(connectionId, sessionId) {
+      const bucket = getConversationBucket(connectionId);
+      let session = bucket.sessions.find((item) => item.id === sessionId) || null;
+      if (!session) {
+        if (bucket.sessions.length) {
+          session = bucket.sessions[0];
+        } else {
+          session = createSession(connectionId);
+        }
+      }
+      return session;
+    }
+
+    function getSelectedSessionId(connectionId) {
+      const key = connectionId || '__no_connection__';
+      return chatSelectionState.sessionByConnection[key] || null;
+    }
+
+    function setSelectedSessionId(connectionId, sessionId) {
+      const key = connectionId || '__no_connection__';
+      chatSelectionState.sessionByConnection[key] = sessionId;
+      scheduleChatStatePersist();
+    }
+
+    function loadConnectionSecret(connectionId) {
+      if (!connectionId) return '';
+      try {
+        return localStorage.getItem(`${CONNECTION_SECRET_PREFIX}${connectionId}`) || '';
+      } catch (_) {
+        return '';
+      }
+    }
+
+    let selectedSessionId = getSelectedSessionId(selectedConnectionId);
+    let chatState = ensureConversation(selectedConnectionId, selectedSessionId);
+    selectedSessionId = chatState.id;
+    setSelectedSessionId(selectedConnectionId, selectedSessionId);
 
     container.innerHTML = `
       <div class="chat-pane">
@@ -4358,8 +4695,10 @@ async function renderChat() {
             <span class="title-text" style="font-weight:600;">Chat</span>
             <span class="subtitle" id="chat-provider-label"></span>
           </div>
-          <div class="chat-controls" style="display:flex;gap:6px;align-items:center;">
-            <select id="chat-agent-select" class="vscode-select" style="min-width:160px;"></select>
+          <div class="chat-controls" style="display:flex;gap:6px;align-items:center;min-width:0;">
+            <select id="chat-connection-select" class="vscode-select" style="width:180px;max-width:180px;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;"></select>
+            <select id="chat-session-select" class="vscode-select" style="width:180px;max-width:180px;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;"></select>
+            <button id="chat-new" class="settings-btn settings-btn-secondary" title="New chat">＋ New</button>
             <button id="chat-export" class="settings-btn settings-btn-secondary" title="Export conversation">🗒 Export</button>
           </div>
         </div>
@@ -4384,15 +4723,24 @@ async function renderChat() {
     const sendBtn = document.getElementById('chat-send');
     const stopBtn = document.getElementById('chat-stop');
     const exportBtn = document.getElementById('chat-export');
+    const newChatBtn = document.getElementById('chat-new');
     const providerLabelEl = document.getElementById('chat-provider-label');
-    const agentSelect = document.getElementById('chat-agent-select');
-    try { if (agentSelect) { const host = container.querySelector('.chat-header') || container; __attachCustomPicker(agentSelect, host) } } catch (_) {}
+    const connectionSelect = document.getElementById('chat-connection-select');
+    const sessionSelect = document.getElementById('chat-session-select');
+    try { if (connectionSelect) { const host = container.querySelector('.chat-header') || container; __attachCustomPicker(connectionSelect, host) } } catch (_) {}
+    try { if (sessionSelect) { const host = container.querySelector('.chat-header') || container; __attachCustomPicker(sessionSelect, host) } } catch (_) {}
 
     function escapeHtml(str) {
       return String(str).replace(/[&<>]/g, (s) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[s]));
     }
 
-    function fallbackChatContext(snapshot) {
+    function truncateSelectLabel(value, maxChars = 22) {
+      const text = typeof value === 'string' ? value : String(value || '');
+      if (text.length <= maxChars) return text;
+      return `${text.slice(0, Math.max(1, maxChars - 1))}…`;
+    }
+
+    function fallbackChatContext() {
       const promptService = window.AIPromptService;
       const defaultId = AI_FREE_PROVIDER_ID;
       let prompt = '';
@@ -4408,101 +4756,58 @@ async function renderChat() {
       return {
         providerId: defaultId,
         providerLabel: label,
-        model: snapshot?.agent?.metadata?.modelHint || '',
+        model: window.AIConfiguration?.getDefaultModel?.(defaultId) || '',
         prompt,
-        agent: snapshot?.agent || null
+        connectionId: null,
+        connectionName: 'No connection selected'
       };
     }
 
-    function resolveChatContext(snapshot) {
-      let base = null;
-      if (providerFactory?.resolveAgentContext) {
-        try {
-          const context = providerFactory.resolveAgentContext(snapshot);
-          if (context && context.providerId) {
-            base = {
-              providerId: context.providerId,
-              providerLabel: context.providerLabel || fallbackChatContext(snapshot).providerLabel,
-              model: context.model || '',
-              prompt: context.prompt || '',
-              agent: context.agent || snapshot?.agent || null
-            };
-          }
-        } catch (error) {
-          console.error('[RightActivityBar] Failed to resolve agent context:', error);
-        }
+    function resolveChatContext(connection) {
+      if (!connection) {
+        return fallbackChatContext();
       }
-      if (!base) {
-        base = fallbackChatContext(snapshot);
-      }
-
-      // Align chat model with the AI Sputnik connection if one is associated
-      // with this agent (metadata.connectionId). This ensures that when the
-      // user selects a model in the connection manager, chat uses the same
-      // and can optionally enable advanced logging and request parameters
-      // on a per-connection basis.
+      const providerId = connection.providerId || AI_FREE_PROVIDER_ID;
+      const providerLabel = providerFactory?.getProviderLabel
+        ? providerFactory.getProviderLabel(providerId)
+        : providerId;
+      let prompt = '';
       try {
-        const agent = snapshot?.agent || base.agent || null;
-        let connectionId = agent?.metadata?.connectionId || null;
-        if (window.SettingsStore) {
-          let connections = [];
-          try {
-            const ensured = window.SettingsStore.ensureAiConnections?.();
-            if (Array.isArray(ensured) && ensured.length) {
-              connections = ensured;
-            } else if (typeof window.SettingsStore.getAiConnections === 'function') {
-              const list = window.SettingsStore.getAiConnections();
-              if (Array.isArray(list)) connections = list;
-            }
-          } catch (_) {}
-          if (!connectionId && Array.isArray(connections) && connections.length) {
-            const defaultConnection = connections.find((entry) => entry && entry.status === 'ok') || connections[0];
-            connectionId = defaultConnection?.id || null;
-          }
-          const connection = Array.isArray(connections)
-            ? connections.find((entry) => entry && entry.id === connectionId)
-            : null;
-          if (connection && connection.providerId && connection.primaryModelId) {
-            // Only override if provider matches or model is not yet set
-            if (!base.model || providerFactory?.normalizeProviderId?.(base.providerId) === providerFactory?.normalizeProviderId?.(connection.providerId)) {
-              base.model = connection.primaryModelId;
-            }
-          }
-          if (connection) {
-            base.connectionId = connection.id;
-            const meta = (connection.metadata && typeof connection.metadata === 'object' && !Array.isArray(connection.metadata))
-              ? connection.metadata
-              : {};
-            base.advancedLogging = meta.advancedLogging === true;
-            const cfg = meta.requestConfig && typeof meta.requestConfig === 'object' && !Array.isArray(meta.requestConfig)
-              ? meta.requestConfig
-              : null;
-            if (cfg) {
-              base.requestOptions = {};
-              if (typeof cfg.temperature === 'number' && Number.isFinite(cfg.temperature)) {
-                base.requestOptions.temperature = cfg.temperature;
-              }
-              if (typeof cfg.maxTokens === 'number' && Number.isFinite(cfg.maxTokens) && cfg.maxTokens > 0) {
-                base.requestOptions.max_tokens = cfg.maxTokens;
-              }
-            }
-          }
-        }
-      } catch (error) {
-        console.warn('[RightActivityBar] Failed to align chat model with connection settings:', error);
+        prompt = window.AIPromptService?.loadPrompt?.(providerId) || '';
+      } catch (_) {}
+      if (!prompt) {
+        try {
+          prompt = window.AIInstructionManager?.getRawTemplate?.('vba-conversion') || '';
+        } catch (_) {}
       }
 
-      return base;
-    }
+      const base = {
+        providerId,
+        providerLabel,
+        model: connection.primaryModelId || window.AIConfiguration?.getDefaultModel?.(providerId) || '',
+        prompt,
+        connectionId: connection.id,
+        connectionName: connection.name || connection.id,
+        advancedLogging: false
+      };
 
-    function getAgentSnapshot(agentId) {
-      if (!agentId || !agentStore) return null;
-      const current = agentStore.getSelectedAgent?.();
-      if (current?.agent?.id === agentId) return current;
-      const list = agentStore.listAgents?.(agentStore.getActiveSetId?.()) || [];
-      const found = list.find((agent) => agent.id === agentId);
-      if (!found) return null;
-      return { agent: found, setId: agentStore.getActiveSetId?.() };
+      const meta = (connection.metadata && typeof connection.metadata === 'object' && !Array.isArray(connection.metadata))
+        ? connection.metadata
+        : {};
+      base.advancedLogging = meta.advancedLogging === true;
+      const cfg = meta.requestConfig && typeof meta.requestConfig === 'object' && !Array.isArray(meta.requestConfig)
+        ? meta.requestConfig
+        : null;
+      if (cfg) {
+        base.requestOptions = {};
+        if (typeof cfg.temperature === 'number' && Number.isFinite(cfg.temperature)) {
+          base.requestOptions.temperature = cfg.temperature;
+        }
+        if (typeof cfg.maxTokens === 'number' && Number.isFinite(cfg.maxTokens) && cfg.maxTokens > 0) {
+          base.requestOptions.max_tokens = cfg.maxTokens;
+        }
+      }
+      return base;
     }
 
     function renderMessages() {
@@ -4514,85 +4819,85 @@ async function renderChat() {
       messagesEl.scrollTop = messagesEl.scrollHeight;
     }
 
-    let suppressStoreEvent = false;
-
-    function applyAgentSnapshot(snapshot) {
-      currentAgentSnapshot = snapshot || null;
-      selectedAgentId = currentAgentSnapshot?.agent?.id || null;
-      chatState = ensureConversation(selectedAgentId);
-      currentChatContext = resolveChatContext(currentAgentSnapshot);
-      const setKey = activeSetId || 'main';
-      selectedPerSet[setKey] = selectedAgentId || '';
-      if (agentSelect) {
-        const targetValue = selectedAgentId || '';
-        if (agentSelect.value !== targetValue) {
-          agentSelect.value = targetValue;
-        }
+    function refreshConnectionSelect() {
+      if (!connectionSelect) return;
+      connectionCatalog = listConnections();
+      const options = connectionCatalog.map((connection) => {
+        const fullLabel = connection.name || connection.id;
+        return `<option value="${escapeHtml(connection.id)}" title="${escapeHtml(fullLabel)}">${escapeHtml(truncateSelectLabel(fullLabel))}</option>`;
+      });
+      connectionSelect.innerHTML = options.join('');
+      if (!findConnectionById(connectionCatalog, selectedConnectionId)) {
+        selectedConnectionId = connectionCatalog[0]?.id || null;
       }
+      chatSelectionState.connectionId = selectedConnectionId;
+      connectionSelect.value = selectedConnectionId || '';
+    }
+
+    function refreshSessionSelect() {
+      if (!sessionSelect) return;
+      const bucket = getConversationBucket(selectedConnectionId);
+      const options = (bucket.sessions || []).map((session) => {
+        const title = session.title || 'New chat';
+        return `<option value="${escapeHtml(session.id)}" title="${escapeHtml(title)}">${escapeHtml(truncateSelectLabel(title))}</option>`;
+      });
+      sessionSelect.innerHTML = options.join('');
+      if (!(bucket.sessions || []).some((session) => session.id === selectedSessionId)) {
+        selectedSessionId = bucket.sessions[0]?.id || null;
+      }
+      if (selectedSessionId) {
+        sessionSelect.value = selectedSessionId;
+      }
+    }
+
+    function applyChatSelection(connectionId, sessionId) {
+      selectedConnectionId = connectionId || null;
+      chatSelectionState.connectionId = selectedConnectionId;
+      chatState = ensureConversation(selectedConnectionId, sessionId || getSelectedSessionId(selectedConnectionId));
+      selectedSessionId = chatState.id;
+      setSelectedSessionId(selectedConnectionId, selectedSessionId);
+      scheduleChatStatePersist();
+      currentChatContext = resolveChatContext(findConnectionById(connectionCatalog, selectedConnectionId));
+      refreshConnectionSelect();
+      refreshSessionSelect();
       if (providerLabelEl) {
-        if (currentAgentSnapshot?.agent) {
-          const name = currentAgentSnapshot.agent.name || 'Agent';
-          providerLabelEl.textContent = `${name} • ${currentChatContext.providerLabel}`;
+        if (currentChatContext.connectionId) {
+          const modelText = currentChatContext.model ? ` • ${currentChatContext.model}` : '';
+          providerLabelEl.textContent = `${currentChatContext.providerLabel}${modelText}`;
         } else {
-          providerLabelEl.textContent = `Global • ${currentChatContext.providerLabel}`;
+          providerLabelEl.textContent = 'Select connection in AI Connection Settings';
         }
       }
       renderMessages();
     }
 
-    const selectOptions = ['<option value="">Global (No Agent)</option>'];
-    allAgents.forEach((agent) => {
-      const name = escapeHtml(agent.name || 'Agent');
-      selectOptions.push(`<option value="${agent.id}">${name}</option>`);
-    });
-    if (agentSelect) {
-      agentSelect.innerHTML = selectOptions.join('');
-      agentSelect.value = selectedAgentId || '';
-    }
-
-    if (window.__chatAgentStoreUnsub && typeof window.__chatAgentStoreUnsub === 'function') {
-      try { window.__chatAgentStoreUnsub(); } catch (_) {}
-      window.__chatAgentStoreUnsub = null;
-    }
-    if (agentStore && typeof agentStore.on === 'function') {
-      window.__chatAgentStoreUnsub = agentStore.on(agentStore.events?.AGENT_SELECTED || 'ai-agent:selected', (evt) => {
-        if (suppressStoreEvent) return;
-        const payload = evt?.detail || evt || {};
-        const snapshot = payload.agent ? { agent: payload.agent, setId: payload.setId } : null;
-        applyAgentSnapshot(snapshot);
-        window.LogService?.logInfo?.('AI Chat', 'agent-selected', {
-          agentId: snapshot?.agent?.id || null,
-          providerId: currentChatContext?.providerId
-        });
-      });
-    }
-
-    function handleSelectChange(value) {
-      const nextId = value || null;
-      if (agentStore) {
-        suppressStoreEvent = true;
-        try { agentStore.selectAgent(nextId, undefined, { silent: false }); } catch (_) {}
-        suppressStoreEvent = false;
-        applyAgentSnapshot(getAgentSnapshot(nextId));
-      } else {
-        applyAgentSnapshot(null);
-      }
-    }
-
-    agentSelect?.addEventListener('change', (event) => {
-      handleSelectChange(event.target.value);
+    connectionSelect?.addEventListener('change', (event) => {
+      const nextConnectionId = event.target.value || null;
+      applyChatSelection(nextConnectionId, getSelectedSessionId(nextConnectionId));
     });
 
-    applyAgentSnapshot(currentAgentSnapshot);
+    sessionSelect?.addEventListener('change', (event) => {
+      const nextSessionId = event.target.value || null;
+      applyChatSelection(selectedConnectionId, nextSessionId);
+    });
+
+    newChatBtn?.addEventListener('click', () => {
+      const next = createSession(selectedConnectionId);
+      applyChatSelection(selectedConnectionId, next.id);
+    });
+
+    applyChatSelection(selectedConnectionId, selectedSessionId);
 
     function buildConversationTranscript() {
-      const context = currentChatContext || resolveChatContext(currentAgentSnapshot);
-      const agentName = currentAgentSnapshot?.agent?.name || 'Global';
+      const context = currentChatContext || resolveChatContext(findConnectionById(connectionCatalog, selectedConnectionId));
+      const chatName = chatState?.title || 'Chat';
       const timestamp = new Date().toISOString();
       const header = [
         '# AI Chat Transcript',
-        `Agent: ${agentName}`,
+        `Chat: ${chatName}`,
+        `Connection: ${context.connectionName || 'n/a'}`,
         `Provider: ${context.providerLabel}`,
+        `Model: ${context.model || 'default'}`,
         `Timestamp: ${timestamp}`,
         ''
       ];
@@ -4602,21 +4907,21 @@ async function renderChat() {
 
     exportBtn?.addEventListener('click', () => {
       if (!chatState.messages || !chatState.messages.length) {
-        window.LogService?.logWarning?.('AI Chat', 'Export skipped (no messages)', { agentId: selectedAgentId });
+        window.LogService?.logWarning?.('AI Chat', 'Export skipped (no messages)', { connectionId: selectedConnectionId, sessionId: selectedSessionId });
         return;
       }
       const transcript = buildConversationTranscript();
       const blob = new Blob([transcript], { type: 'text/markdown;charset=utf-8' });
       const url = URL.createObjectURL(blob);
       const link = document.createElement('a');
-      const agentName = (currentAgentSnapshot?.agent?.name || 'global').replace(/\s+/g, '-').toLowerCase();
+      const chatName = (chatState?.title || 'chat').replace(/\s+/g, '-').toLowerCase();
       link.href = url;
-      link.download = `ai-chat-${agentName}-${Date.now()}.md`;
+      link.download = `ai-chat-${chatName}-${Date.now()}.md`;
       document.body.appendChild(link);
       link.click();
       document.body.removeChild(link);
       URL.revokeObjectURL(url);
-      window.LogService?.logInfo?.('AI Chat', 'export', { agentId: selectedAgentId, messages: chatState.messages.length });
+      window.LogService?.logInfo?.('AI Chat', 'export', { connectionId: selectedConnectionId, sessionId: selectedSessionId, messages: chatState.messages.length });
     });
 
     function setChatBusy(isBusy) {
@@ -4634,12 +4939,14 @@ async function renderChat() {
       chatState.messages.push({ role: 'user', content: text });
       chatState.messages.push({ role: 'assistant', content: '' });
       renderMessages();
+      scheduleChatStatePersist();
 
-      const context = currentChatContext || resolveChatContext(currentAgentSnapshot);
-      const agentIdForLog = selectedAgentId || null;
+      const context = currentChatContext || resolveChatContext(findConnectionById(connectionCatalog, selectedConnectionId));
+      const connectionIdForLog = selectedConnectionId || null;
       const systemPrompt = context.prompt || '';
 
-      const providerApiKey = window.AIStorage?.getApiKey?.(context.providerId || AI_FREE_PROVIDER_ID);
+      const providerApiKey = (context.connectionId ? loadConnectionSecret(context.connectionId) : '')
+        || window.AIStorage?.getApiKey?.(context.providerId || AI_FREE_PROVIDER_ID);
       if (!providerApiKey) {
         const last = chatState.messages[chatState.messages.length - 1];
         last.content = '[Error] API key is not configured. Open AI Connection Settings and save your key first.';
@@ -4652,7 +4959,7 @@ async function renderChat() {
         const last = chatState.messages[chatState.messages.length - 1];
         last.content = `${last.content || ''}\n[Error] AI provider factory unavailable.`;
         renderMessages();
-        window.LogService?.logError?.('AI Chat', 'provider-factory-missing', { agentId: agentIdForLog });
+        window.LogService?.logError?.('AI Chat', 'provider-factory-missing', { connectionId: connectionIdForLog });
         return;
       }
 
@@ -4662,7 +4969,8 @@ async function renderChat() {
       pending.forEach((entry) => conversation.push({ role: entry.role, content: entry.content }));
 
       window.LogService?.logInfo?.('AI Chat', 'send', {
-        agentId: agentIdForLog,
+        connectionId: connectionIdForLog,
+        sessionId: selectedSessionId,
         providerId: context.providerId,
         messageLength: text.length
       });
@@ -4685,6 +4993,7 @@ async function renderChat() {
         const last = chatState.messages[chatState.messages.length - 1];
         last.content += delta || '';
         renderMessages();
+        scheduleChatStatePersist(300);
       };
 
       try {
@@ -4708,22 +5017,42 @@ async function renderChat() {
           const last = chatState.messages[chatState.messages.length - 1];
           last.content = finalText || last.content;
           renderMessages();
+          scheduleChatStatePersist();
           window.LogService?.logInfo?.('AI Chat', 'response', {
-            agentId: agentIdForLog,
+            connectionId: connectionIdForLog,
+            sessionId: selectedSessionId,
             providerId: context.providerId,
             length: (finalText || '').length
           });
         }
       } catch (error) {
         const last = chatState.messages[chatState.messages.length - 1];
-        last.content = `${last.content || ''}\n[Error] ${error?.message || error}`;
+        const rawError = error?.message || String(error);
+        let friendlyError = rawError;
+        const lower = typeof rawError === 'string' ? rawError.toLowerCase() : String(rawError).toLowerCase();
+        if ((lower.includes('permission denied') || lower.includes('does not have access to model')) && context?.connectionId) {
+          const requestedModel = context.model || 'selected model';
+          friendlyError = `${rawError}\nTip: model "${requestedModel}" is not available for your project. Open AI Connection Settings, pick one of available models from suggestions, save connection, then retry.`;
+        }
+        last.content = `${last.content || ''}\n[Error] ${friendlyError}`;
         renderMessages();
+        scheduleChatStatePersist();
         window.LogService?.logError?.('AI Chat', 'error', {
-          agentId: agentIdForLog,
+          connectionId: connectionIdForLog,
+          sessionId: selectedSessionId,
           providerId: context.providerId,
-          message: error?.message || String(error)
+          message: rawError
         });
       } finally {
+        chatState.updatedAt = Date.now();
+        if ((chatState.title || 'New chat') === 'New chat') {
+          const firstUser = (chatState.messages || []).find((entry) => entry.role === 'user' && typeof entry.content === 'string' && entry.content.trim());
+          if (firstUser) {
+            chatState.title = firstUser.content.trim().slice(0, 48);
+            refreshSessionSelect();
+          }
+        }
+        scheduleChatStatePersist();
         setChatBusy(false);
         stopBtn.onclick = null;
       }
