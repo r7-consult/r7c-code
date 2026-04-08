@@ -136,6 +136,205 @@ try {
     return { min, max }
   }
 
+  function __isPrimarySelectActivationEvent(event) {
+    if (!event) return true
+    if (event.button !== undefined && event.button > 0) return false
+    if (event.which !== undefined && event.which > 1) return false
+    return true
+  }
+
+  function __closeSelectPicker(pickerEl) {
+    if (!pickerEl) return
+    try { pickerEl.__cleanup?.() } catch (_) {}
+    try { pickerEl.remove() } catch (_) {}
+  }
+
+  // Desktop runtimes do not always deliver a native mousedown sequence reliably.
+  // Bind a small activation shim so the custom picker still opens from click/pointer.
+  function __bindStableSelectActivation(target, onActivate, options = {}) {
+    if (!target || typeof target.addEventListener !== 'function' || typeof onActivate !== 'function') return
+    const bindingKey = options.bindingKey || '__stableSelectActivationBound'
+    if (target[bindingKey]) return
+    target[bindingKey] = true
+
+    let lastPressEventAt = 0
+    let lastActivationAt = 0
+
+    const handleActivate = (event, reason) => {
+      const isKeyboard = reason === 'keydown'
+      const now = Date.now()
+
+      if (!isKeyboard && !__isPrimarySelectActivationEvent(event)) {
+        return
+      }
+
+      if (reason === 'pointerdown' || reason === 'mousedown') {
+        if ((now - lastPressEventAt) < 80) return
+        lastPressEventAt = now
+      } else if (reason === 'click' || reason === 'pointerup') {
+        if ((now - lastPressEventAt) < 250) return
+      }
+
+      if ((now - lastActivationAt) < 80) return
+      lastActivationAt = now
+
+      if (event) {
+        event.preventDefault()
+        event.stopPropagation()
+      }
+
+      onActivate({
+        byKeyboard: isKeyboard,
+        event,
+        reason
+      })
+    }
+
+    target.addEventListener('pointerdown', (event) => handleActivate(event, 'pointerdown'), true)
+    target.addEventListener('mousedown', (event) => handleActivate(event, 'mousedown'), true)
+    target.addEventListener('pointerup', (event) => handleActivate(event, 'pointerup'), true)
+    target.addEventListener('click', (event) => handleActivate(event, 'click'), true)
+    target.addEventListener('keydown', (event) => {
+      const key = event.key || event.which
+      if (key !== 'Enter' && key !== ' ' && key !== 'Spacebar' && key !== 'ArrowDown' && key !== 'ArrowUp' && key !== 13 && key !== 32 && key !== 38 && key !== 40) {
+        return
+      }
+      handleActivate(event, 'keydown')
+    })
+  }
+
+  // ADR-023: Custom dropdown overlay helpers (for reliable selects inside panels)
+  function __openSelectPicker(selectEl, hostEl, byKeyboard = false) {
+    if (!selectEl || !hostEl) return
+    const id = `picker-${selectEl.id || selectEl.name || selectEl.className || 'generic'}`
+    const existing = document.getElementById(id)
+    if (existing) {
+      __closeSelectPicker(existing)
+    }
+    const hostRect = hostEl.getBoundingClientRect()
+    const rect = selectEl.getBoundingClientRect()
+    const picker = document.createElement('div')
+    picker.id = id
+    picker.className = 'settings-dropdown'
+    try {
+      const owner = selectEl?.id || selectEl?.name || 'generic'
+      window.TestId?.setTestId?.(picker, `activity-right-picker-${owner}`)
+    } catch (_) {}
+    picker.style.position = 'absolute'
+    picker.style.left = `${Math.max(0, rect.left - hostRect.left)}px`
+    picker.style.top = `${Math.max(0, rect.bottom - hostRect.top + 4)}px`
+    picker.style.minWidth = `${Math.max(rect.width, 200)}px`
+    picker.style.width = `${Math.max(rect.width, 200)}px`
+    picker.style.maxWidth = `${Math.max(rect.width, 200)}px`
+    picker.style.maxHeight = '240px'
+    picker.style.overflowY = 'auto'
+    picker.style.overflowX = 'hidden'
+    picker.style.background = 'var(--color-bg-primary, #1f1f1f)'
+    picker.style.color = 'var(--color-text-primary, #d4d4d4)'
+    picker.style.border = '1px solid var(--color-border-default, #3c3c3c)'
+    picker.style.borderRadius = '6px'
+    picker.style.boxShadow = '0 8px 24px rgba(0,0,0,0.4)'
+    picker.style.zIndex = '3000'
+    picker.style.padding = '4px'
+    const list = document.createElement('div')
+    list.setAttribute('role', 'listbox')
+    try {
+      const owner = selectEl?.id || selectEl?.name || 'generic'
+      window.TestId?.setTestId?.(list, `activity-right-picker-list-${owner}`)
+    } catch (_) {}
+    list.style.display = 'flex'
+    list.style.flexDirection = 'column'
+    list.style.gap = '2px'
+    picker.appendChild(list)
+
+    const buildItem = (opt) => {
+      const item = document.createElement('div')
+      item.setAttribute('role', 'option')
+      item.tabIndex = 0
+      item.textContent = opt.textContent || opt.value
+      item.dataset.value = opt.value
+      try {
+        const owner = selectEl?.id || selectEl?.name || 'generic'
+        const value = window.TestId?.toKebab?.(opt.value) || 'option'
+        window.TestId?.setTestId?.(item, `activity-right-picker-option-${owner}-${value}`)
+      } catch (_) {}
+      item.style.padding = '6px 10px'
+      item.style.borderRadius = '4px'
+      item.style.cursor = 'pointer'
+      item.style.outline = 'none'
+      item.style.display = 'block'
+      item.style.width = '100%'
+      item.style.minWidth = '0'
+      item.style.boxSizing = 'border-box'
+      item.style.whiteSpace = 'nowrap'
+      item.style.overflow = 'hidden'
+      item.style.textOverflow = 'ellipsis'
+      item.title = opt.textContent || opt.value || ''
+      const isActive = selectEl.value === opt.value
+      item.style.background = isActive ? 'var(--vscode-list-focusBackground,#094771)' : 'transparent'
+      item.style.color = isActive ? 'var(--vscode-list-focusForeground,#ffffff)' : 'var(--vscode-foreground,#d4d4d4)'
+      item.addEventListener('mouseenter', () => { item.style.background = 'var(--vscode-list-hoverBackground, rgba(255,255,255,0.08))' })
+      item.addEventListener('mouseleave', () => {
+        const active = (selectEl.value === opt.value)
+        item.style.background = active ? 'var(--vscode-list-focusBackground,#094771)' : 'transparent'
+        item.style.color = active ? 'var(--vscode-list-focusForeground,#ffffff)' : 'var(--vscode-foreground,#d4d4d4)'
+      })
+      const commit = () => {
+        try {
+          selectEl.value = opt.value
+          selectEl.dispatchEvent(new Event('change', { bubbles: true }))
+        } catch (_) {}
+        __closeSelectPicker(picker)
+      }
+      item.addEventListener('click', commit)
+      item.addEventListener('keydown', (event) => {
+        if (event.key === 'Enter' || event.key === ' ') {
+          event.preventDefault()
+          commit()
+        }
+      })
+      return item
+    }
+
+    Array.from(selectEl.options || []).forEach((opt) => list.appendChild(buildItem(opt)))
+    hostEl.appendChild(picker)
+
+    const onOutside = (event) => {
+      if (picker.contains(event.target) || event.target === selectEl) return
+      __closeSelectPicker(picker)
+    }
+    const onKey = (event) => {
+      if (event.key !== 'Escape') return
+      event.preventDefault()
+      __closeSelectPicker(picker)
+      try { selectEl.focus?.() } catch (_) {}
+    }
+
+    picker.__cleanup = () => {
+      window.removeEventListener('pointerdown', onOutside, true)
+      window.removeEventListener('mousedown', onOutside, true)
+      window.removeEventListener('click', onOutside, true)
+      window.removeEventListener('keydown', onKey, true)
+    }
+
+    window.addEventListener('pointerdown', onOutside, true)
+    window.addEventListener('mousedown', onOutside, true)
+    window.addEventListener('click', onOutside, true)
+    window.addEventListener('keydown', onKey, true)
+
+    if (byKeyboard) {
+      const active = list.querySelector('[role="option"]')
+      try { active && active.focus && active.focus() } catch (_) {}
+    }
+  }
+
+  function __attachCustomPicker(selectEl, hostEl) {
+    if (!selectEl || !hostEl) return
+    __bindStableSelectActivation(selectEl, ({ byKeyboard }) => {
+      __openSelectPicker(selectEl, hostEl, byKeyboard)
+    }, { bindingKey: '__customPickerBound' })
+  }
+
   function performInit() {
     try { console.info('[RightActivityBar] init invoked', { version: SCRIPT_VERSION }); } catch (_) {}
     ensureContainers();
@@ -1166,118 +1365,6 @@ try {
       inspectorDisposers.push(() => {
         try { target.removeEventListener(type, handler, options || false); } catch (_) {}
       });
-    }
-
-    // ADR-023: Custom dropdown overlay helpers (for reliable selects inside panels)
-    function __openSelectPicker(selectEl, hostEl, byKeyboard = false) {
-      if (!selectEl || !hostEl) return
-      const id = `picker-${selectEl.id || selectEl.name || selectEl.className || 'generic'}`
-      const existing = document.getElementById(id)
-      if (existing) {
-        try { existing.__cleanup?.() } catch (_) {}
-        try { existing.remove() } catch (_) {}
-      }
-      const hostRect = hostEl.getBoundingClientRect()
-      const rect = selectEl.getBoundingClientRect()
-      const picker = document.createElement('div')
-      picker.id = id
-      picker.className = 'settings-dropdown'
-      try {
-        const owner = selectEl?.id || selectEl?.name || 'generic'
-        window.TestId?.setTestId?.(picker, `activity-right-picker-${owner}`)
-      } catch (_) {}
-      picker.style.position = 'absolute'
-      picker.style.left = `${Math.max(0, rect.left - hostRect.left)}px`
-      picker.style.top = `${Math.max(0, rect.bottom - hostRect.top + 4)}px`
-      picker.style.minWidth = `${Math.max(rect.width, 200)}px`
-      picker.style.width = `${Math.max(rect.width, 200)}px`
-      picker.style.maxWidth = `${Math.max(rect.width, 200)}px`
-      picker.style.maxHeight = '240px'
-      picker.style.overflowY = 'auto'
-      picker.style.overflowX = 'hidden'
-      picker.style.background = 'var(--color-bg-primary, #1f1f1f)'
-      picker.style.color = 'var(--color-text-primary, #d4d4d4)'
-      picker.style.border = '1px solid var(--color-border-default, #3c3c3c)'
-      picker.style.borderRadius = '6px'
-      picker.style.boxShadow = '0 8px 24px rgba(0,0,0,0.4)'
-      picker.style.zIndex = '3000'
-      picker.style.padding = '4px'
-      const list = document.createElement('div')
-      list.setAttribute('role', 'listbox')
-      try {
-        const owner = selectEl?.id || selectEl?.name || 'generic'
-        window.TestId?.setTestId?.(list, `activity-right-picker-list-${owner}`)
-      } catch (_) {}
-      list.style.display = 'flex'
-      list.style.flexDirection = 'column'
-      list.style.gap = '2px'
-      picker.appendChild(list)
-
-      const buildItem = (opt) => {
-        const item = document.createElement('div')
-        item.setAttribute('role', 'option')
-        item.tabIndex = 0
-        item.textContent = opt.textContent || opt.value
-        item.dataset.value = opt.value
-        try {
-          const owner = selectEl?.id || selectEl?.name || 'generic'
-          const value = window.TestId?.toKebab?.(opt.value) || 'option'
-          window.TestId?.setTestId?.(item, `activity-right-picker-option-${owner}-${value}`)
-        } catch (_) {}
-        item.style.padding = '6px 10px'
-        item.style.borderRadius = '4px'
-        item.style.cursor = 'pointer'
-        item.style.outline = 'none'
-        item.style.display = 'block'
-        item.style.width = '100%'
-        item.style.minWidth = '0'
-        item.style.boxSizing = 'border-box'
-        item.style.whiteSpace = 'nowrap'
-        item.style.overflow = 'hidden'
-        item.style.textOverflow = 'ellipsis'
-        item.title = opt.textContent || opt.value || ''
-        const isActive = selectEl.value === opt.value
-        item.style.background = isActive ? 'var(--vscode-list-focusBackground,#094771)' : 'transparent'
-        item.style.color = isActive ? 'var(--vscode-list-focusForeground,#ffffff)' : 'var(--vscode-foreground,#d4d4d4)'
-        item.addEventListener('mouseenter', () => { item.style.background = 'var(--vscode-list-hoverBackground, rgba(255,255,255,0.08))' })
-        item.addEventListener('mouseleave', () => {
-          const active = (selectEl.value === opt.value)
-          item.style.background = active ? 'var(--vscode-list-focusBackground,#094771)' : 'transparent'
-          item.style.color = active ? 'var(--vscode-list-focusForeground,#ffffff)' : 'var(--vscode-foreground,#d4d4d4)'
-        })
-        const commit = () => {
-          try { selectEl.value = opt.value; selectEl.dispatchEvent(new Event('change', { bubbles: true })) } catch (_) {}
-          try { picker.__cleanup?.() } catch (_) {}
-          try { picker.remove() } catch (_) {}
-        }
-        item.addEventListener('click', commit)
-        item.addEventListener('keydown', (e) => { if (e.key === 'Enter') commit() })
-        return item
-      }
-
-      Array.from(selectEl.options || []).forEach(opt => list.appendChild(buildItem(opt)))
-      hostEl.appendChild(picker)
-      const onOutside = (e) => { if (!picker.contains(e.target)) { try { picker.__cleanup?.() } catch (_) {} try { picker.remove() } catch (_) {} } }
-      const onKey = (e) => { if (e.key === 'Escape') { try { picker.__cleanup?.() } catch (_) {} try { picker.remove() } catch (_) {} } }
-      picker.__cleanup = () => { window.removeEventListener('mousedown', onOutside, true); window.removeEventListener('keydown', onKey, true) }
-      window.addEventListener('mousedown', onOutside, true)
-      window.addEventListener('keydown', onKey, true)
-      if (byKeyboard) {
-        const active = list.querySelector('[role="option"]')
-        try { active && active.focus && active.focus() } catch (_) {}
-      }
-    }
-
-    function __attachCustomPicker(selectEl, hostEl) {
-      if (!selectEl || !hostEl) return
-      if (selectEl.__customPickerBound) return
-      selectEl.__customPickerBound = true
-      addListener(selectEl, 'mousedown', (e) => { e.preventDefault(); e.stopPropagation(); __openSelectPicker(selectEl, hostEl, false) }, true)
-      addListener(selectEl, 'keydown', (e) => {
-        if (e.key === 'Enter' || e.key === ' ' || e.key === 'ArrowDown') {
-          e.preventDefault(); e.stopPropagation(); __openSelectPicker(selectEl, hostEl, true)
-        }
-      })
     }
 
     function escapeHtml(value) {
@@ -2392,30 +2479,18 @@ try {
       });
 
       const providerSelect = inspectorEl.querySelector('#ai-connection-provider-select');
-      addInspectorListener(providerSelect, 'mousedown', (event) => {
-        event.preventDefault();
+      __bindStableSelectActivation(providerSelect, () => {
         showProFeatureNotice({ featureName: 'Provider switching', subtitle: 'Switching provider is available in Pro version.' });
-      });
-      addInspectorListener(providerSelect, 'keydown', (event) => {
-        if (event.key !== 'Enter' && event.key !== ' ' && event.key !== 'ArrowDown') return;
-        event.preventDefault();
-        showProFeatureNotice({ featureName: 'Provider switching', subtitle: 'Switching provider is available in Pro version.' });
-      });
+      }, { bindingKey: '__providerSelectNoticeBound' });
       addInspectorListener(providerSelect, 'change', () => {
         connection.providerId = AI_FREE_PROVIDER_ID;
         providerSelect.value = AI_FREE_PROVIDER_ID;
       });
 
       Array.from(inspectorEl.querySelectorAll('.connection-model-select')).forEach((selectNode) => {
-        addInspectorListener(selectNode, 'mousedown', (event) => {
-          event.preventDefault();
+        __bindStableSelectActivation(selectNode, () => {
           showProFeatureNotice({ featureName: 'Model selection', subtitle: 'Model customization is available in Pro version.' });
-        });
-        addInspectorListener(selectNode, 'keydown', (event) => {
-          if (event.key !== 'Enter' && event.key !== ' ' && event.key !== 'ArrowDown') return;
-          event.preventDefault();
-          showProFeatureNotice({ featureName: 'Model selection', subtitle: 'Model customization is available in Pro version.' });
-        });
+        }, { bindingKey: '__modelSelectNoticeBound' });
       });
 
       // Status now reflects the most recent test result and is not manually editable.
@@ -3139,6 +3214,10 @@ try {
     const jobOutputEl = document.getElementById('ai-agent-job-output');
     const jobHistorySelect = document.getElementById('ai-agent-job-history-select');
     const jobDetailsCopyBtn = document.getElementById('ai-agent-job-details-copy');
+    try {
+      const host = document.getElementById('right-pane-content') || container;
+      if (jobHistorySelect && host) __attachCustomPicker(jobHistorySelect, host)
+    } catch (_) {}
     let promptEditor = window.__rightPromptEditor || null;
     let currentProviderId = null;
     let currentAgentId = null;

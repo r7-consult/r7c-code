@@ -58,19 +58,43 @@ const USE_ASC_SIMPLE_REQUEST = false;  // TASK-068: Disable buggy AscSimpleReque
 // 3. DESKTOP MODE DETECTION (CORS Bypass)
 // =============================================================================
 
+function isFileProtocolContext() {
+	if (window.location && window.location.protocol === 'file:') {
+		return true;
+	}
+	if (window.document && window.document.currentScript &&
+	    typeof window.document.currentScript.src === 'string' &&
+	    window.document.currentScript.src.indexOf('file:///') === 0) {
+		return true;
+	}
+	return false;
+}
+
+function hasDesktopBridge() {
+	return !!(
+		typeof window.AscDesktopEditor !== 'undefined' ||
+		typeof window.AscSimpleRequest !== 'undefined' ||
+		(window.Asc && window.Asc.plugin)
+	);
+}
+
 /**
  * Detect OnlyOffice Desktop mode (file:// origins that need CORS bypass)
  * Pattern from AI Plugin: scripts/engine/storage.js:41-59
  */
 const isLocalDesktop = (function() {
-	if (window.navigator && window.navigator.userAgent.toLowerCase().indexOf("ascdesktopeditor") < 0)
-		return false;  // Not OnlyOffice Desktop
-	if (window.location && window.location.protocol === "file:")
-		return true;  // file:// protocol
-	if (window.document && window.document.currentScript &&
-	    window.document.currentScript.src.indexOf("file:///") === 0)
-		return true;  // Script loaded from file:///
-	return false;
+	const userAgent = (window.navigator && typeof window.navigator.userAgent === 'string')
+		? window.navigator.userAgent.toLowerCase()
+		: '';
+	const hasDesktopUserAgent = userAgent.indexOf('ascdesktopeditor') >= 0;
+
+	if (!isFileProtocolContext()) {
+		return false;
+	}
+
+	// Linux desktop builds are not guaranteed to expose the same user-agent
+	// token as Windows/macOS, so also trust the host bridge objects.
+	return hasDesktopUserAgent || hasDesktopBridge();
 })();
 
 /**
@@ -84,6 +108,13 @@ const isLocalDesktopForNotStreamedRequests = (function() {
 		return true;  // OnlyOffice custom protocol
 	return false;
 })();
+
+function isDesktopLikeRuntime() {
+	return isLocalDesktopForNotStreamedRequests === true ||
+		isLocalDesktop === true ||
+		(window.AIFetchPolyfill && window.AIFetchPolyfill.isDesktopMode === true) ||
+		(hasDesktopBridge() && isFileProtocolContext());
+}
 
 // Log Desktop mode detection for debugging
 if (isLocalDesktopForNotStreamedRequests) {
@@ -579,7 +610,7 @@ class AIProvider {
 	        if (Object.prototype.hasOwnProperty.call(safeOptions, 'signal')) {
 	            delete safeOptions.signal;
 	        }
-	        const isDesktop = (typeof window !== 'undefined') ? (window.isLocalDesktopForNotStreamedRequests === true) : false;
+	        const isDesktop = isDesktopLikeRuntime();
 	        const useResponses = (typeof window !== 'undefined' && window.AIConfiguration)
 	            ? window.AIConfiguration.getUseResponsesAPI()
 	            : true;
@@ -685,7 +716,8 @@ class AIProvider {
 		    async _sendResponsesStreaming(url, body, onDelta, externalSignal, returnMeta = false) {
 		        const abortContext = this._createAbortContext(externalSignal);
 		        const controller = abortContext.controller;
-		        let reader = null;
+            let reader = null;
+            const acc = window.ResponsesCompat.createAccumulator();
 		        try {
 		            const response = await fetch(url, {
 	                method: 'POST',
@@ -714,11 +746,30 @@ class AIProvider {
                 }
             }
 
+            // Desktop/polyfilled runtimes can return a fully buffered response
+            // without a readable stream. In that case degrade to non-streaming
+            // extraction instead of hard-failing on response.body.getReader().
+            if (!response.body || typeof response.body.getReader !== 'function') {
+                const payload = await response.json();
+                acc.text = window.ResponsesCompat.extractText(payload);
+                acc.responseId = typeof payload?.id === 'string' ? payload.id : '';
+                acc.model = typeof payload?.model === 'string' ? payload.model : '';
+                if (Array.isArray(payload?.output) && typeof window.ResponsesCompat.mapToolCall === 'function') {
+                    payload.output.forEach((item) => {
+                        const toolCall = window.ResponsesCompat.mapToolCall(item);
+                        if (toolCall) acc.toolCalls.push(toolCall);
+                    });
+                }
+                clearTimeout(abortContext.timeoutId);
+                try { abortContext.detachPluginAbort?.(); } catch (_) {}
+                try { abortContext.detachExternalAbort?.(); } catch (_) {}
+                return returnMeta ? acc : (acc.text || '');
+            }
+
             // Read SSE stream
             reader = response.body.getReader();
             const decoder = new TextDecoder();
             let buffer = '';
-            const acc = window.ResponsesCompat.createAccumulator();
 
             while (true) {
                 const { done, value } = await reader.read();
@@ -782,7 +833,7 @@ class AIProvider {
 	        if (Object.prototype.hasOwnProperty.call(safeOptions, 'signal')) {
 	            delete safeOptions.signal;
 	        }
-	        const isDesktop = (typeof window !== 'undefined') ? (window.isLocalDesktopForNotStreamedRequests === true) : false;
+	        const isDesktop = isDesktopLikeRuntime();
 	        const useResponses = (typeof window !== 'undefined' && window.AIConfiguration)
 	            ? window.AIConfiguration.getUseResponsesAPI()
 	            : true;
